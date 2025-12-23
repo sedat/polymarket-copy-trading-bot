@@ -1,0 +1,25 @@
+{
+  "name": "polymarket-copy-trading-bot",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "start": "node --enable-source-maps dist/index.js",
+    "dev": "ts-node --esm --transpile-only src/index.ts",
+    "lint": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@polymarket/clob-client": "^5.1.2",
+    "@polymarket/order-utils": "^3.0.1",
+    "dotenv": "^17.2.3",
+    "ethers": "5.7.2",
+    "pino": "^9.14.0",
+    "pino-pretty": "^13.1.3"
+  },
+  "devDependencies": {
+    "@types/node": "^25.0.3",
+    "ts-node": "^10.9.2",
+    "typescript": "^5.3.3"
+  }
+}
