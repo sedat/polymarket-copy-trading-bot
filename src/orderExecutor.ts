@@ -1,8 +1,12 @@
 import { Wallet } from "ethers";
-import { Trade } from "./polymarketApi.js";
+import { Trade as RestTrade } from "./polymarketApi.js";
+import { Trade as WsTrade } from "./polymarketWs.js";
 import { Config } from "./config.js";
 import { retry, createLogger } from "./utils.js";
 import type { Logger } from "pino";
+
+// Common trade type that works with both REST and WebSocket trades
+export type Trade = RestTrade | WsTrade;
 
 export type CopyIntent = {
   trade: Trade;

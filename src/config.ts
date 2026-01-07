@@ -17,6 +17,7 @@ export type Config = {
   maxRetries: number;
   minRequestIntervalMs: number;
   maxTrades?: number;
+  useWebSocket: boolean;
 };
 
 const requiredEnv = ["TARGET_TRADER", "PRIVATE_KEY", "PUBLIC_ADDRESS", "PROXY_WALLET_ADDRESS"] as const;
@@ -59,7 +60,8 @@ export function loadConfig(): Config {
   const logLevel = process.env.LOG_LEVEL || "info";
   const maxRetries = Number(process.env.MAX_RETRIES || 3);
   const minRequestIntervalMs = Number(process.env.MIN_REQUEST_INTERVAL_MS || 200);
-  
+  const useWebSocket = (process.env.USE_WEBSOCKET || "true").toLowerCase() === "true";
+
   // Parse MAX_TRADES: if undefined/empty/invalid, no limit (undefined)
   let maxTrades: number | undefined;
   const maxTradesEnv = process.env.MAX_TRADES;
@@ -89,5 +91,6 @@ export function loadConfig(): Config {
     maxRetries,
     minRequestIntervalMs,
     maxTrades,
+    useWebSocket,
   };
 }

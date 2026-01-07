@@ -1,14 +1,15 @@
 # Polymarket Copy Trading Bot
 
-A configurable copy trading bot for Polymarket that mirrors trades from a target trader's wallet. The bot polls the Polymarket API for new trades and automatically places equivalent orders with your account using a fixed USD notional amount.
+A configurable copy trading bot for Polymarket that mirrors trades from a target trader's wallet. The bot connects to Polymarket's WebSocket API for real-time trade detection and automatically places equivalent orders with your account using a fixed USD notional amount.
 
 ## Features
 
-- 🔄 **Automatic Trade Detection**: Polls Polymarket's gamma API for new trades from a target trader
+- 📡 **Real-Time WebSocket**: Connects to Polymarket's RTDS WebSocket for instant trade detection (default)
+- 🔄 **REST Polling Fallback**: Optional REST API polling mode available
 - 💰 **Fixed Notional Copying**: Always invests a fixed USD amount per trade (e.g., $1.50 per trade)
 - 🛡️ **Duplicate Prevention**: Tracks processed trades to avoid duplicate executions
 - 📊 **State Persistence**: Remembers last seen trades across restarts
-- ⚡ **Configurable Polling**: Adjustable polling interval (default: 10 seconds)
+- 🔁 **Auto-Reconnection**: WebSocket automatically reconnects on disconnection
 - 🧪 **Dry Run Mode**: Test without placing real orders
 - 🚫 **Price Filtering**: Automatically skips trades with price per share < $0.35
 - 📈 **Metrics Tracking**: Logs trade execution statistics and success rates
@@ -62,11 +63,11 @@ PROXY_WALLET_ADDRESS=0x...
 ### Optional Variables
 
 ```env
+# Connection mode: true for WebSocket (default), false for REST polling
+USE_WEBSOCKET=true
+
 # Fixed USD amount to invest per trade (default: 1.50)
 COPY_NOTIONAL_USD=1.50
-
-# Polling interval in milliseconds (default: 10000 = 10 seconds)
-POLL_INTERVAL_MS=3000
 
 # Maximum slippage in basis points (default: 50 = 0.5%)
 MAX_SLIPPAGE_BPS=50
@@ -80,11 +81,18 @@ MAX_TRADES=
 # Log level: debug, info, warn, error (default: info)
 LOG_LEVEL=info
 
+# === REST Polling Mode Settings (only used when USE_WEBSOCKET=false) ===
+
+# Polling interval in milliseconds (default: 10000 = 10 seconds)
+POLL_INTERVAL_MS=3000
+
 # Minimum interval between API requests in ms (default: 200)
 MIN_REQUEST_INTERVAL_MS=200
 
 # Maximum retry attempts for failed requests (default: 3)
 MAX_RETRIES=3
+
+# === Other Settings ===
 
 # State file path (default: ./data/state.json)
 STATE_FILE=./data/state.json
@@ -115,25 +123,41 @@ Press `Ctrl+C` to gracefully stop the bot. The bot will save its state before ex
 
 ## How It Works
 
+### WebSocket Mode (Default)
+
+1. **Connection**: The bot connects to Polymarket's RTDS (Real-Time Data Streaming) WebSocket
+2. **Subscription**: Subscribes to the `activity/trades` topic to receive all trades in real-time
+3. **Filtering**: Incoming trades are filtered by:
+   - Proxy wallet address (only processes trades from target trader)
+   - Trade ID (prevents duplicate processing)
+   - Price per share (skips trades < $0.35)
+4. **Execution**: For each matching trade:
+   - Calculates order size based on `COPY_NOTIONAL_USD`
+   - Applies slippage tolerance (`MAX_SLIPPAGE_BPS`)
+   - Places order via Polymarket CLOB API
+   - Updates state to track processed trades
+5. **Reconnection**: Automatically reconnects on disconnection with exponential backoff
+
+### REST Polling Mode (Fallback)
+
+Set `USE_WEBSOCKET=false` to use REST polling instead:
+
 1. **Polling**: The bot polls Polymarket's gamma API every `POLL_INTERVAL_MS` milliseconds
 2. **Filtering**: New trades are filtered by:
    - Timestamp (only trades newer than last seen)
    - Trade ID (prevents duplicate processing)
    - Price per share (skips trades < $0.35)
-3. **Execution**: For each new trade:
-   - Calculates order size based on `COPY_NOTIONAL_USD`
-   - Applies slippage tolerance (`MAX_SLIPPAGE_BPS`)
-   - Places order via Polymarket CLOB API
-   - Updates state to track processed trades
+3. **Execution**: Same as WebSocket mode
 4. **State Management**: Saves state after processing trades to `data/state.json`
 
 ## Architecture
 
 - `src/config.ts` - Loads and validates environment configuration
 - `src/state.ts` - Persists last seen trade ID/timestamp to disk
-- `src/polymarketApi.ts` - Client for Polymarket gamma API (trade feed)
+- `src/polymarketWs.ts` - WebSocket client for Polymarket RTDS (real-time trades)
+- `src/polymarketApi.ts` - REST client for Polymarket gamma API (polling fallback)
 - `src/orderExecutor.ts` - Order execution logic (dry-run logger + CLOB executor)
-- `src/bot.ts` - Main bot logic (polling, deduplication, trade execution)
+- `src/bot.ts` - Main bot logic (WebSocket/polling modes, deduplication, trade execution)
 - `src/utils.ts` - Utility functions (retry, rate limiting, logging)
 - `src/index.ts` - Entry point and graceful shutdown handling
 
@@ -151,17 +175,18 @@ Press `Ctrl+C` to gracefully stop the bot. The bot will save its state before ex
 - Monitor the bot regularly, especially when first starting
 - Set `MAX_TRADES` to limit exposure during testing
 
-⚠️ **API Limitations**:
-- The Polymarket API doesn't support server-side timestamp filtering
-- The bot fetches recent trades and filters client-side
-- Rate limiting is enforced to avoid API throttling
+⚠️ **API Notes**:
+- WebSocket mode receives all trades and filters client-side by wallet address
+- REST polling mode fetches recent trades and filters by timestamp client-side
+- Rate limiting is enforced in REST mode to avoid API throttling
 
 ## Troubleshooting
 
 **Bot not detecting trades?**
-- Check that `TARGET_TRADER` is correct and has recent trades
-- Verify `POLL_INTERVAL_MS` is set appropriately (lower = faster detection)
-- Check logs for API errors
+- Check that `TARGET_TRADER` is the correct proxy wallet address (not EOA)
+- In WebSocket mode, ensure the bot shows "WebSocket connected and listening"
+- In REST mode, verify `POLL_INTERVAL_MS` is set appropriately
+- Check logs for connection errors or API issues
 
 **Orders failing?**
 - Verify `PRIVATE_KEY` matches `PUBLIC_ADDRESS`

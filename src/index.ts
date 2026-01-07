@@ -10,14 +10,19 @@ let botInstance: CopyBot | null = null;
 
 async function main() {
   const config = loadConfig();
-  const api = new PolymarketApi(
-    config.gammaApi,
-    config.targetTrader,
-    config.logLevel,
-    config.minRequestIntervalMs,
-  );
-  const executor = config.dryRun 
-    ? new LoggingExecutor(config.copyNotionalUsd) 
+
+  // Only create REST API client if not using WebSocket (for polling mode)
+  const api = config.useWebSocket
+    ? null
+    : new PolymarketApi(
+        config.gammaApi,
+        config.targetTrader,
+        config.logLevel,
+        config.minRequestIntervalMs,
+      );
+
+  const executor = config.dryRun
+    ? new LoggingExecutor(config.copyNotionalUsd)
     : new ClobExecutor(config);
 
   // Use MAX_TRADES from config (undefined = no limit)

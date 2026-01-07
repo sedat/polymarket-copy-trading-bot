@@ -1,4 +1,5 @@
 import { PolymarketApi, Trade } from "./polymarketApi.js";
+import { PolymarketWs, Trade as WsTrade } from "./polymarketWs.js";
 import { BotState, StateStore } from "./state.js";
 import { Config } from "./config.js";
 import { CopyIntent, OrderExecutor } from "./orderExecutor.js";
@@ -24,9 +25,11 @@ export class CopyBot {
   private metrics: BotMetrics;
   private tickCount: number = 0;
   private readonly metricsLogInterval: number = 20; // Log metrics every 20 ticks
+  private wsClient: PolymarketWs | null = null;
+  private metricsInterval: NodeJS.Timeout | null = null;
 
   constructor(
-    private readonly api: PolymarketApi,
+    private readonly api: PolymarketApi | null,
     private readonly executor: OrderExecutor,
     private readonly config: Config,
     maxTrades?: number,
@@ -46,10 +49,161 @@ export class CopyBot {
 
   async start(): Promise<void> {
     this.isRunning = true;
-    
+
     // Validate target trader address format
     if (!/^0x[a-fA-F0-9]{40}$/.test(this.config.targetTrader)) {
       throw new Error(`Invalid target trader address format: ${this.config.targetTrader}`);
+    }
+
+    const mode = this.config.dryRun ? "🧪 DRY RUN MODE" : "🚀 LIVE MODE";
+    const connectionMode = this.config.useWebSocket ? "📡 WebSocket" : "🔄 REST Polling";
+
+    this.logger.info({
+      msg: `🤖 ${mode} - Copy Trading Bot Started`,
+      config: {
+        targetTrader: this.config.targetTrader.slice(0, 10) + "..." + this.config.targetTrader.slice(-8),
+        logic: `Always invest $${this.config.copyNotionalUsd.toFixed(2)} per trade`,
+        maxTrades: this.maxTrades === Infinity ? "unlimited" : this.maxTrades,
+        connectionMode,
+        ...(this.config.useWebSocket ? {} : { pollInterval: `${this.config.pollIntervalMs / 1000}s` }),
+      },
+    });
+
+    if (this.config.useWebSocket) {
+      await this.startWebSocket();
+    } else {
+      await this.startPolling();
+    }
+  }
+
+  private async startWebSocket(): Promise<void> {
+    // Start periodic metrics logging
+    this.metricsInterval = setInterval(() => {
+      this.metrics.uptimeMs = Date.now() - this.metrics.startTime;
+      this.logMetrics();
+    }, this.config.pollIntervalMs * this.metricsLogInterval);
+
+    this.wsClient = new PolymarketWs({
+      targetTrader: this.config.targetTrader,
+      logLevel: this.config.logLevel,
+      onTrade: (trade) => this.handleWsTrade(trade),
+      onError: (error) => {
+        this.logger.error({
+          msg: "❌ WebSocket error",
+          error: error.message,
+        });
+      },
+      onConnect: () => {
+        this.logger.info({ msg: "✅ WebSocket connected and listening for trades" });
+      },
+      onDisconnect: () => {
+        this.logger.warn({ msg: "⚠️ WebSocket disconnected, will attempt to reconnect" });
+      },
+    });
+
+    try {
+      await this.wsClient.connect();
+
+      // Keep the process alive while WebSocket is connected
+      while (!this.abortController.signal.aborted && this.isRunning) {
+        await sleep(1000);
+
+        if (this.tradesExecuted >= this.maxTrades) {
+          this.logger.info({
+            msg: "🎯 Max trades limit reached",
+            tradesExecuted: this.tradesExecuted,
+            maxTrades: this.maxTrades,
+          });
+          await this.stop();
+          process.exit(0);
+        }
+      }
+    } catch (err) {
+      this.logger.error({
+        msg: "❌ WebSocket connection failed",
+        error: err instanceof Error ? err.message : String(err),
+      });
+      throw err;
+    }
+  }
+
+  private async handleWsTrade(trade: WsTrade): Promise<void> {
+    // Check if already processed
+    const processedIds = new Set(this.state.processedTradeIds ?? []);
+    if (processedIds.has(trade.id)) {
+      this.logger.debug({
+        msg: "⏭️ Trade already processed, skipping",
+        tradeId: trade.id.slice(0, 16) + "...",
+      });
+      return;
+    }
+
+    // Skip if price per share is less than $0.35
+    if (trade.price < 0.35) {
+      this.logger.info({
+        msg: "⏭️ Skipping trade - price per share too low",
+        trade: {
+          id: trade.id.slice(0, 8) + "...",
+          side: trade.side.toUpperCase(),
+          price: `$${trade.price.toFixed(4)}`,
+          size: `${trade.amount.toFixed(2)} shares`,
+        },
+        minPricePerShare: "$0.35",
+      });
+      this.markTradeProcessed(trade);
+      return;
+    }
+
+    // Check max trades limit
+    if (this.tradesExecuted >= this.maxTrades) {
+      this.logger.info({
+        msg: "⏭️ Max trades limit reached, ignoring trade",
+        tradeId: trade.id.slice(0, 16) + "...",
+      });
+      return;
+    }
+
+    this.metrics.tradesAttempted++;
+
+    try {
+      await this.execute(trade);
+      this.tradesExecuted++;
+      this.markTradeProcessed(trade);
+      this.stateStore.save(this.state);
+    } catch (err) {
+      this.metrics.tradesFailed++;
+      const sideEmoji = trade.side === "buy" ? "🟢" : "🔴";
+      this.logger.error({
+        msg: `❌ ${sideEmoji} ${trade.side.toUpperCase()} ORDER FAILED`,
+        trade: {
+          id: trade.id.slice(0, 8) + "...",
+          side: trade.side.toUpperCase(),
+          price: `$${trade.price.toFixed(4)}`,
+          size: `${trade.amount.toFixed(2)} shares`,
+        },
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  private markTradeProcessed(trade: Trade | WsTrade): void {
+    if (!this.state.processedTradeIds) {
+      this.state.processedTradeIds = [];
+    }
+    if (!this.state.processedTradeIds.includes(trade.id)) {
+      this.state.processedTradeIds.push(trade.id);
+      if (this.state.processedTradeIds.length > 100) {
+        this.state.processedTradeIds = this.state.processedTradeIds.slice(-100);
+      }
+    }
+    if (!this.state.lastSeenAt || trade.timestamp > this.state.lastSeenAt) {
+      this.state.lastSeenAt = trade.timestamp;
+    }
+  }
+
+  private async startPolling(): Promise<void> {
+    if (!this.api) {
+      throw new Error("REST API client is required for polling mode");
     }
 
     // Validate target trader exists and has trading history
@@ -61,25 +215,15 @@ export class CopyBot {
           targetTrader: this.config.targetTrader.slice(0, 10) + "..." + this.config.targetTrader.slice(-8),
         });
       }
-      } catch (err) {
-        this.logger.error({
-          msg: "❌ Failed to validate target trader",
-          targetTrader: this.config.targetTrader.slice(0, 10) + "..." + this.config.targetTrader.slice(-8),
-          error: err instanceof Error ? err.message : String(err),
-        });
-        throw new Error(`Failed to fetch trades for target trader: ${this.config.targetTrader}`);
-      }
-
-    const mode = this.config.dryRun ? "🧪 DRY RUN MODE" : "🚀 LIVE MODE";
-    this.logger.info({
-      msg: `🤖 ${mode} - Copy Trading Bot Started`,
-      config: {
+    } catch (err) {
+      this.logger.error({
+        msg: "❌ Failed to validate target trader",
         targetTrader: this.config.targetTrader.slice(0, 10) + "..." + this.config.targetTrader.slice(-8),
-        logic: `Always invest $${this.config.copyNotionalUsd.toFixed(2)} per trade`,
-        maxTrades: this.maxTrades === Infinity ? "unlimited" : this.maxTrades,
-        pollInterval: `${this.config.pollIntervalMs / 1000}s`,
-      },
-    });
+        error: err instanceof Error ? err.message : String(err),
+      });
+      throw new Error(`Failed to fetch trades for target trader: ${this.config.targetTrader}`);
+    }
+
     while (!this.abortController.signal.aborted) {
       try {
         await this.tick();
@@ -111,6 +255,19 @@ export class CopyBot {
     }
     this.isRunning = false;
     this.abortController.abort();
+
+    // Clean up WebSocket client
+    if (this.wsClient) {
+      await this.wsClient.disconnect();
+      this.wsClient = null;
+    }
+
+    // Clean up metrics interval
+    if (this.metricsInterval) {
+      clearInterval(this.metricsInterval);
+      this.metricsInterval = null;
+    }
+
     this.stateStore.save(this.state);
     this.logger.info({
       msg: "🛑 Bot shutting down",
@@ -119,6 +276,10 @@ export class CopyBot {
   }
 
   private async tick() {
+    if (!this.api) {
+      throw new Error("REST API client is required for tick()");
+    }
+
     this.tickCount++;
     this.metrics.lastTickAt = Date.now();
     this.metrics.uptimeMs = Date.now() - this.metrics.startTime;
@@ -342,7 +503,7 @@ export class CopyBot {
     return filtered;
   }
 
-  private async execute(trade: Trade) {
+  private async execute(trade: Trade | WsTrade) {
     const intent: CopyIntent = {
       trade,
       notionalUsd: this.config.copyNotionalUsd,
